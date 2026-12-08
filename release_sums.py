@@ -3,7 +3,7 @@
 import argparse
 from collections.abc import Iterable
 import hashlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sys
 
@@ -14,7 +14,7 @@ CHECKSUM_LINE = re.compile(r"([0-9a-fA-F]{64}) [ *](.+)")
 def relative_name(name: str) -> PurePosixPath:
     path = PurePosixPath(name)
     if (
-        not path.parts or path.is_absolute() or ".." in path.parts
+        not path.parts or path.is_absolute() or PureWindowsPath(name).drive or ".." in path.parts
         or path.as_posix() != name or "\\" in name
         or not all(char.isprintable() for char in name)
     ):
@@ -34,8 +34,15 @@ def digest_file(root: Path, name: str) -> str:
     return digest.hexdigest()
 
 
+def resolve_root(root: Path) -> Path:
+    resolved = root.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError(f"expected a directory for --root: {root}")
+    return resolved
+
+
 def build_manifest(root: Path, names: Iterable[str]) -> str:
-    root = root.resolve(strict=True)
+    root = resolve_root(root)
     ordered = sorted(names)
     if len(ordered) != len(set(ordered)):
         raise ValueError("duplicate release paths")
@@ -62,7 +69,7 @@ def read_manifest(lines: Iterable[str]) -> dict[str, str]:
 
 
 def verify_manifest(root: Path, checksums: dict[str, str]) -> list[str]:
-    root = root.resolve(strict=True)
+    root = resolve_root(root)
     errors = []
     for name, expected in checksums.items():
         try:
@@ -91,11 +98,13 @@ def main(argv: list[str] | None = None) -> int:
             print(build_manifest(args.root, args.files))
             return 0
         if args.manifest == "-":
-            checksums = read_manifest(sys.stdin)
+            checksums = read_manifest(line.decode("utf-8") for line in sys.stdin.buffer)
         else:
             with Path(args.manifest).open(encoding="utf-8") as lines:
                 checksums = read_manifest(lines)
         errors = verify_manifest(args.root, checksums)
+    except UnicodeError:
+        parser.exit(2, "release-sums: expected a UTF-8 manifest\n")
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(2, f"release-sums: {error}\n")
     if errors:
