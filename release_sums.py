@@ -1,9 +1,14 @@
-"""Generate portable SHA-256 manifests for release files."""
+"""Generate and verify SHA-256 manifests for release files."""
 
 import argparse
 from collections.abc import Iterable
 import hashlib
 from pathlib import Path, PurePosixPath
+import re
+import sys
+
+
+CHECKSUM_LINE = re.compile(r"([0-9a-fA-F]{64}) [ *](.+)")
 
 
 def relative_name(name: str) -> PurePosixPath:
@@ -37,19 +42,67 @@ def build_manifest(root: Path, names: Iterable[str]) -> str:
     return "\n".join(f"{digest_file(root, name)}  {name}" for name in ordered)
 
 
+def read_manifest(lines: Iterable[str]) -> dict[str, str]:
+    checksums = {}
+    for number, raw_line in enumerate(lines, 1):
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            continue
+        match = CHECKSUM_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(f"line {number}: expected a SHA-256 digest and a file name")
+        digest, name = match.groups()
+        relative_name(name)
+        if name in checksums:
+            raise ValueError(f"line {number}: duplicate release path {name!r}")
+        checksums[name] = digest.lower()
+    if not checksums:
+        raise ValueError("the manifest contains no checksums")
+    return checksums
+
+
+def verify_manifest(root: Path, checksums: dict[str, str]) -> list[str]:
+    root = root.resolve(strict=True)
+    errors = []
+    for name, expected in checksums.items():
+        try:
+            actual = digest_file(root, name)
+        except (OSError, ValueError, RuntimeError) as error:
+            errors.append(f"{name!r}: {error}")
+            continue
+        if actual != expected:
+            errors.append(f"{name!r}: SHA-256 mismatch")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="release-sums", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build", help="write a SHA-256 manifest to standard output")
     build.add_argument("--root", default=Path("."), type=Path)
     build.add_argument("files", nargs="+")
+    check = commands.add_parser("check", help="verify the files listed in a SHA-256 manifest")
+    check.add_argument("--root", default=Path("."), type=Path)
+    check.add_argument("manifest", help="manifest file or - for standard input")
     args = parser.parse_args(argv)
 
     try:
-        manifest = build_manifest(args.root, args.files)
+        if args.command == "build":
+            print(build_manifest(args.root, args.files))
+            return 0
+        if args.manifest == "-":
+            checksums = read_manifest(sys.stdin)
+        else:
+            with Path(args.manifest).open(encoding="utf-8") as lines:
+                checksums = read_manifest(lines)
+        errors = verify_manifest(args.root, checksums)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(2, f"release-sums: {error}\n")
-    print(manifest)
+    if errors:
+        for error in errors:
+            print(f"release-sums: {error}", file=sys.stderr)
+        return 1
+    print(f"Verified {len(checksums)} file(s).")
     return 0
 
 
